@@ -3,99 +3,51 @@ package ar.edu.dai.robotmonitor
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.viewModels
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
-import ar.edu.dai.robotmonitor.mock.MockSettings
-import ar.edu.dai.robotmonitor.remote.ApiClient
-import ar.edu.dai.robotmonitor.remote.RobotDto
-import ar.edu.dai.robotmonitor.mock.OperatorSource
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.launch
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import ar.edu.dai.robotmonitor.ui.*
 
 class MainActivity : ComponentActivity() {
+    private val viewModel: FleetViewModel by viewModels()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val settings = MockSettings(applicationContext)
-        val client = ApiClient(settings)
         setContent {
             MaterialTheme(colorScheme = lightColorScheme(primary = Color(0xFF174C72))) {
-                RobotScreen(client)
+                // Recolección compatible con el ciclo de vida: se pausa cuando la Activity no está visible.
+                val state by viewModel.state.collectAsStateWithLifecycle()
+                RobotScreen(
+                    state = state,
+                    onActualizar = viewModel::actualizar,
+                    onFiltro = viewModel::cambiarFiltro,
+                    onBusqueda = viewModel::cambiarBusqueda,
+                    onSolicitar = viewModel::solicitarOperacion,
+                    onConsultarOperador = viewModel::consultarOperador
+                )
             }
         }
     }
 }
 
-// Implementación inicial deliberadamente incompleta. Refactorizar sin alterar el mock.
+/** UI sin lógica de datos: dibuja el estado y comunica acciones al ViewModel. */
 @Composable
-fun RobotScreen(client: ApiClient) {
-    var robots by remember { mutableStateOf(emptyList<RobotDto>()) }
-    var loading by remember { mutableStateOf(false) }
-    var message by remember { mutableStateOf("Sin información") }
-    var result by remember { mutableStateOf("Sin solicitudes") }
-    var search by remember { mutableStateOf("") }
-    val scope = rememberCoroutineScope()
-    var operatorLoading by remember { mutableStateOf(false) }
-    var operatorMessage by remember { mutableStateOf("Sin consulta") }
-
-    // GET auxiliar. Al refactorizar, mover el acceso a datos fuera de Compose.
-    fun consultarOperador() {
-        if (operatorLoading) return
-        operatorLoading = true
-        scope.launch {
-            operatorMessage = "Consultando operador..."
-            try {
-                val publico = client.operatorSource() == OperatorSource.PUBLIC
-                val origen = if (publico) "HTTPS público" else "Mock local"
-                val api = if (publico) client.publicOperator else client.mockOperator
-                val ficha = api.consultarOperador()
-                operatorMessage = "$origen: ${ficha.name} (${ficha.username})"
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                operatorMessage = "No se pudo consultar el operador."
-            } finally {
-                operatorLoading = false
-            }
-        }
-    }
-
-    suspend fun actualizar() {
-        loading = true
-        try {
-            robots = client.api.obtenerRobots()
-            message = "Consulta finalizada"
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            robots = emptyList()
-            message = "Sin robots"
-        } finally {
-            loading = false
-        }
-    }
-
-    fun solicitar(id: String) {
-        scope.launch {
-            result = "Enviando solicitud..."
-            try {
-                val reply = client.api.solicitarOperacion(id)
-                result = if (reply.accepted) "Operación completada" else "Solicitud rechazada"
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                result = "Solicitud rechazada"
-            }
-        }
-    }
-
-    LaunchedEffect(Unit) { actualizar() }
-
+fun RobotScreen(
+    state: FleetUiState,
+    onActualizar: () -> Unit,
+    onFiltro: (FleetFilter) -> Unit,
+    onBusqueda: (String) -> Unit,
+    onSolicitar: (String) -> Unit,
+    onConsultarOperador: () -> Unit
+) {
     Scaffold { innerPadding ->
         LazyColumn(
             modifier = Modifier.fillMaxSize().padding(innerPadding),
@@ -104,54 +56,102 @@ fun RobotScreen(client: ApiClient) {
         ) {
             item {
                 Text("Robot Operations Monitor", style = MaterialTheme.typography.headlineSmall)
-                Text("DAI · Proyecto base", style = MaterialTheme.typography.labelMedium)
+                Text("Consultas de flota: GET ${state.getCount} · POST ${state.postCount}",
+                    style = MaterialTheme.typography.labelMedium)
             }
             item {
                 Card(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                         Text("Operador", style = MaterialTheme.typography.titleSmall)
-                        OutlinedButton(onClick = { consultarOperador() },
-                            enabled = !operatorLoading) { Text("Consultar operador") }
-                        if (operatorLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
-                        Text(operatorMessage, style = MaterialTheme.typography.bodySmall)
+                        OutlinedButton(onClick = onConsultarOperador, enabled = !state.operador.cargando) {
+                            Text("Consultar operador")
+                        }
+                        if (state.operador.cargando) LinearProgressIndicator(Modifier.fillMaxWidth())
+                        Text(state.operador.mensaje, style = MaterialTheme.typography.bodySmall)
                     }
                 }
             }
             item {
-                OutlinedTextField(value = search, onValueChange = { search = it },
+                OutlinedTextField(value = state.busqueda, onValueChange = onBusqueda,
                     label = { Text("Buscar por nombre o ID") }, singleLine = true,
                     modifier = Modifier.fillMaxWidth())
             }
             item {
-                Button(onClick = { scope.launch { actualizar() } }, enabled = !loading,
-                    modifier = Modifier.fillMaxWidth()) { Text("Actualizar") }
-                if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-                Text(message, style = MaterialTheme.typography.bodyMedium)
-                Text("Resultado: $result", style = MaterialTheme.typography.bodyMedium)
+                Button(onClick = onActualizar, enabled = !state.cargando, modifier = Modifier.fillMaxWidth()) {
+                    Text("Actualizar")
+                }
+                if (state.cargando) LinearProgressIndicator(Modifier.fillMaxWidth())
+                EstadoFlota(state.status)
             }
-            val visible = robots.filter { it.name.contains(search, ignoreCase = true) || it.id.contains(search, ignoreCase = true) }
-            item { Text("Robots: ${visible.size}", style = MaterialTheme.typography.titleMedium) }
-            items(visible, key = { it.id }) { robot ->
-                RobotCard(robot, onOperation = { solicitar(robot.id) })
+            item {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(selected = state.filtro == FleetFilter.TODOS,
+                        onClick = { onFiltro(FleetFilter.TODOS) }, label = { Text("Todos") })
+                    FilterChip(selected = state.filtro == FleetFilter.CRITICOS,
+                        onClick = { onFiltro(FleetFilter.CRITICOS) },
+                        label = { Text("Críticos (ERROR o batería < 20%)") })
+                }
+            }
+            item {
+                Text("Robots: ${state.items.size} de ${state.total}", style = MaterialTheme.typography.titleMedium)
+            }
+            items(state.items, key = { it.robot.id }) { item ->
+                RobotCard(item, onSolicitar = { onSolicitar(item.robot.id) })
             }
         }
     }
 }
 
 @Composable
-private fun RobotCard(robot: RobotDto, onOperation: () -> Unit) {
+private fun EstadoFlota(status: FleetStatus) {
+    val (texto, error) = when (status) {
+        FleetStatus.CargaInicial -> "Cargando flota..." to false
+        is FleetStatus.ConDatos -> "Flota actualizada a las ${hora(status.actualizadoA)}" to false
+        is FleetStatus.FlotaVaciaConfirmada ->
+            "Flota vacía confirmada: la consulta de las ${hora(status.actualizadoA)} no informó robots." to false
+        is FleetStatus.ErrorSinDatos ->
+            "No se pudo obtener la flota (${status.motivo}) y no hay datos guardados. Tocá Actualizar para reintentar." to true
+        is FleetStatus.ErrorConDatos ->
+            "Error de comunicación (${status.motivo}). Se muestran los datos guardados de las ${hora(status.datosDe)}." to true
+    }
+    Text(texto, color = if (error) MaterialTheme.colorScheme.error else Color.Unspecified,
+        style = MaterialTheme.typography.bodyMedium)
+}
+
+@Composable
+private fun RobotCard(item: RobotItem, onSolicitar: () -> Unit) {
+    val robot = item.robot
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            Text("${robot.id} · ${robot.name}", style = MaterialTheme.typography.titleMedium)
+            Text("${robot.id} · ${robot.name}" + if (robot.critical) " · CRÍTICO" else "",
+                style = MaterialTheme.typography.titleMedium,
+                color = if (robot.critical) MaterialTheme.colorScheme.error else Color.Unspecified)
             Text("Sector: ${robot.sector}")
             Text("Batería: ${robot.battery}% · Estado: ${robot.status}")
             LinearProgressIndicator(progress = (robot.battery / 100f).coerceIn(0f, 1f),
                 modifier = Modifier.fillMaxWidth())
-            val seconds = ((System.currentTimeMillis() - robot.updatedAt) / 1000L).coerceAtLeast(0)
-            Text("Antigüedad al renderizar: ${seconds}s", style = MaterialTheme.typography.bodySmall)
-            Button(onClick = onOperation, modifier = Modifier.fillMaxWidth()) {
+            Text("Telemetría de hace ${item.ageSeconds}s", style = MaterialTheme.typography.bodySmall)
+            // El botón refleja la regla, pero el ViewModel vuelve a validar al procesar la acción.
+            Button(onClick = onSolicitar, enabled = item.motivoBloqueo == null, modifier = Modifier.fillMaxWidth()) {
                 Text("Solicitar operación")
             }
+            item.motivoBloqueo?.let {
+                Text("No se puede solicitar: $it", style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error)
+            }
+            item.aviso?.let {
+                Text("Solicitud no enviada: $it", style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error)
+            }
+            item.operacion?.let { Text(textoOperacion(it), style = MaterialTheme.typography.bodyMedium) }
         }
     }
+}
+
+private fun textoOperacion(op: OperationState): String = when (op) {
+    OperationState.EnCurso -> "Solicitud en curso..."
+    is OperationState.Aceptada -> "Solicitud aceptada: ${op.detalle}. (No confirma la ejecución física.)"
+    is OperationState.Rechazada -> "Solicitud rechazada: ${op.detalle}."
+    is OperationState.Desconocida ->
+        "Resultado desconocido (${op.motivo}): no se sabe si el gateway la recibió. Verificá el robot antes de volver a solicitar."
 }

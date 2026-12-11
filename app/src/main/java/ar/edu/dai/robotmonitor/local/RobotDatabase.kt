@@ -10,9 +10,9 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
 
-// Infraestructura disponible, todavía no integrada en la aplicación inicial.
 @Entity(tableName = "robots")
 data class RobotEntity(
     @PrimaryKey val id: String,
@@ -23,19 +23,43 @@ data class RobotEntity(
     val updatedAt: Long
 )
 
+/**
+ * Una sola fila (id = 1): momento de la última consulta exitosa.
+ * Distingue "nunca se obtuvo la flota" de "la flota confirmada está vacía".
+ */
+@Entity(tableName = "sync_info")
+data class SyncInfo(@PrimaryKey val id: Int = 1, val lastSuccessAt: Long)
+
 @Dao
-interface RobotDao {
+abstract class RobotDao {
     @Query("SELECT * FROM robots ORDER BY id")
-    fun observarTodos(): Flow<List<RobotEntity>>
+    abstract fun observarTodos(): Flow<List<RobotEntity>>
+
+    @Query("SELECT lastSuccessAt FROM sync_info WHERE id = 1")
+    abstract fun observarUltimaSincronizacion(): Flow<Long?>
 
     @Query("DELETE FROM robots")
-    suspend fun eliminarTodos()
+    protected abstract suspend fun eliminarTodos()
 
     @Insert(onConflict = OnConflictStrategy.ABORT)
-    suspend fun insertarTodos(robots: List<RobotEntity>)
+    protected abstract suspend fun insertarTodos(robots: List<RobotEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    protected abstract suspend fun guardarSincronizacion(info: SyncInfo)
+
+    /**
+     * Cada respuesta exitosa es la flota completa: se reemplaza todo en una transacción.
+     * Si algo falla (por ejemplo un id duplicado), se revierte y queda la última flota válida.
+     */
+    @Transaction
+    open suspend fun reemplazarFlota(robots: List<RobotEntity>, momento: Long) {
+        eliminarTodos()
+        insertarTodos(robots)
+        guardarSincronizacion(SyncInfo(lastSuccessAt = momento))
+    }
 }
 
-@Database(entities = [RobotEntity::class], version = 1, exportSchema = false)
+@Database(entities = [RobotEntity::class, SyncInfo::class], version = 1, exportSchema = false)
 abstract class RobotDatabase : RoomDatabase() {
     abstract fun robotDao(): RobotDao
 
